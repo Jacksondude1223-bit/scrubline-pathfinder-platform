@@ -1379,9 +1379,11 @@ impl Api {
                 who.operator()?;
                 let f: Flow = parse(body)?;
                 ml::validate_flow(&f).map_err(bad)?;
-                let m = &self.store.data.model;
-                let mut v =
-                    json!({"score":ml::score(m,&f),"label":ml::predict(m,&f),"ready":m.ready});
+                // Scored by the model a node would judge the flow with.
+                let published = &self.store.data.model;
+                let m = published.judging();
+                let mut v = json!({"score":ml::score(m,&f),"label":ml::predict(m,&f),"ready":m.ready,"model":if std::ptr::eq(m, published) {"flow"} else {"wide"}});
+                let m = published;
                 // A flow carrying HTTP requests is scored by the request model too, request by
                 // request, the way the layer-7 rules hand them to it.
                 let requests = crate::httpfilter::requests(&f);

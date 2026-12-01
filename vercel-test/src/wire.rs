@@ -779,6 +779,9 @@ pub struct GameStats {
 pub struct MLStats {
     #[serde(deserialize_with = "null_default")]
     pub ready: bool,
+    /// Whether the wide flow model judges flows in the flow model's place.
+    #[serde(deserialize_with = "null_default")]
+    pub wide: bool,
     #[serde(deserialize_with = "null_default")]
     pub scored: u64,
     #[serde(deserialize_with = "null_default")]
