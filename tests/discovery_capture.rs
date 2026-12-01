@@ -337,3 +337,62 @@ fn capture_status_survives_the_typed_heartbeat_and_stays_out_of_global_summaries
     );
     assert!(stats.summary().discovery_capture.is_none());
 }
+
+#[test]
+fn a_port_forwarding_tunnel_is_discovered_under_its_public_address() {
+    use pathfinder::model::PortForward;
+    let mut p = program();
+    p.prefixes = vec!["198.51.100.7/32".into()];
+    p.tunnels = vec![NodeTunnel {
+        interface: IFACE.into(),
+        local: "198.51.100.7".into(),
+        prefixes: vec!["198.51.100.7/32".into()],
+        port_forward: Some(PortForward {
+            backend: "198.18.0.2".parse().unwrap(),
+            ports: vec![27015],
+        }),
+        ..Default::default()
+    }];
+    let mut pipe = Pipeline::new(p);
+    // On the tunnel the server is the backend address, 198.18.0.2.
+    let rewrite = |mut bytes: Vec<u8>, reply: bool| {
+        let at = if reply { 12 } else { 16 };
+        bytes[at..at + 4].copy_from_slice(&[198, 18, 0, 2]);
+        seal(&mut bytes);
+        bytes
+    };
+    let request = rewrite(
+        packet(false, b"\xff\xff\xff\xffTSource Engine Query\0", None),
+        false,
+    );
+    let reply = rewrite(packet(true, b"\xff\xff\xff\xffA1234", None), true);
+    for i in 0..2 {
+        assert_eq!(
+            pipe.observe_discovery_packet(IFACE, Direction::ToOrigin, &request, 1000 + i * 10),
+            Some(true)
+        );
+        assert_eq!(
+            pipe.observe_discovery_packet(IFACE, Direction::FromOrigin, &reply, 1001 + i * 10),
+            Some(true)
+        );
+    }
+    let rows = discoveries(&mut pipe, 2000);
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["destination"], "198.51.100.7/32");
+    assert_eq!(rows[0]["port"], 27015);
+    assert_eq!(rows[0]["protocol"], "a2s");
+    assert_eq!(rows[0]["confirmations"], 2);
+    // The untranslated public address never appears on this tunnel, and other backend ports are
+    // not the tunnel's to forward.
+    let public = packet(false, b"\xff\xff\xff\xffTSource Engine Query\0", None);
+    assert_eq!(
+        pipe.observe_discovery_packet(IFACE, Direction::ToOrigin, &public, 3000),
+        Some(false)
+    );
+    let mut closed = request.clone();
+    closed[22..24].copy_from_slice(&7777u16.to_be_bytes());
+    assert_eq!(
+        pipe.observe_discovery_packet(IFACE, Direction::ToOrigin, &closed, 3000),
+        Some(false)
+    );
+}

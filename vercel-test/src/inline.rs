@@ -12,6 +12,10 @@ use std::io;
 /// The most messages taken from the queue before verdicts go back, and so the most packets judged
 /// under one hold of the agent's lock.
 pub const BATCH: usize = 64;
+/// The mark on the challenge replies the agent sends, which the ruleset leaves out of connection
+/// tracking: a tracked reply from a port-forwarding address would claim the client's next packet
+/// as its own connection's, and that packet would never be translated to the backend.
+pub const REPLY_MARK: u32 = 0x5c1b;
 /// How many packets the kernel holds for the agent before it forwards the rest unjudged.
 pub const QUEUE_MAXLEN: u32 = 4096;
 
@@ -476,7 +480,18 @@ mod platform {
                 libc::IPPROTO_RAW,
             )
         };
-        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+        let fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })?;
+        let mark: libc::c_int = REPLY_MARK as libc::c_int;
+        let marked = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const libc::c_int).cast(),
+                mem::size_of_val(&mark) as libc::socklen_t,
+            )
+        };
+        (marked == 0).then_some(fd)
     }
     impl Sender {
         pub fn open() -> io::Result<Self> {
@@ -538,13 +553,14 @@ mod platform {
 pub use platform::{Queue, Queued, Sender};
 
 /// Runs queue `number` until the process ends: takes the queued packets in batches, judges each
-/// batch with `judge` and sends the verdicts back, recording what it did in `status`. A queue
+/// batch with `judge`, which may rewrite a flow's destination to the address a challenge is to be
+/// sourced from, and sends the verdicts back, recording what it did in `status`. A queue
 /// that cannot be opened or fails is retried every two seconds; the kernel forwards unjudged
 /// meanwhile.
 #[cfg(target_os = "linux")]
 pub fn run<J, S>(number: u16, mut judge: J, mut status: S)
 where
-    J: FnMut(&[Option<Flow>], i64) -> Vec<Verdict>,
+    J: FnMut(&mut [Option<Flow>], i64) -> Vec<Verdict>,
     S: FnMut(&Status),
 {
     let mut state = Status {
@@ -591,9 +607,9 @@ where
                 .flat_map(|b| Queue::packets(b))
                 .collect();
             if !queued.is_empty() {
-                let flows: Vec<Option<Flow>> =
+                let mut flows: Vec<Option<Flow>> =
                     queued.iter().map(|q| q.packet.and_then(flow)).collect();
-                let verdicts = judge(&flows, now);
+                let verdicts = judge(&mut flows, now);
                 for (i, q) in queued.iter().enumerate() {
                     state.packets += 1;
                     let verdict = if flows[i].is_none() {

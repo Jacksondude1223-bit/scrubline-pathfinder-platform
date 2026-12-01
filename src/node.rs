@@ -647,7 +647,7 @@ fn idle_agent(state: &Shared) -> Option<MutexGuard<'_, Agent>> {
 /// is accepted.
 fn judge_inline(
     state: &Shared,
-    flows: &[Option<crate::model::Flow>],
+    flows: &mut [Option<crate::model::Flow>],
     now: i64,
 ) -> Vec<crate::inline::Verdict> {
     use crate::inline::Verdict;
@@ -656,11 +656,13 @@ fn judge_inline(
         return vec![Verdict::Accept; flows.len()];
     }
     flows
-        .iter()
+        .iter_mut()
         .map(|f| {
             let Some(f) = f else {
                 return Verdict::Accept;
             };
+            // Left rewritten for the caller, which sources a challenge from the public address.
+            agent.pipe.forwarded_destination(f);
             let d = agent.pipe.inline_game(f, now);
             if d.action == "drop"
                 && agent
@@ -1466,7 +1468,7 @@ mod tests {
         outside.dst_ip = "198.51.100.1".into();
         let state = Arc::new(Mutex::new(a));
         assert_eq!(
-            judge_inline(&state, &[None, Some(outside)], 1000),
+            judge_inline(&state, &mut [None, Some(outside)], 1000),
             vec![crate::inline::Verdict::Accept; 2]
         );
         assert!(locked(&state)
@@ -1476,7 +1478,7 @@ mod tests {
             .report()
             .prefixes
             .is_empty());
-        let verdicts = judge_inline(&state, &vec![Some(flow); 1024], 1000);
+        let verdicts = judge_inline(&state, &mut vec![Some(flow); 1024], 1000);
         assert!(verdicts
             .iter()
             .all(|verdict| *verdict == crate::inline::Verdict::Drop));

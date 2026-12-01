@@ -12,7 +12,7 @@ The agent renders queue rules only for game filters that:
 
 TCP is not queued. A TCP handshake segment carries no payload for a profile to judge, and HTTP rules need the connection's context. Those filters keep their current behavior. A filter bound to every port (`dport` 0) is not queued either, because that would send all of a customer's UDP through userspace.
 
-For each customer tunnel built on the node (not port-forwarding or return-only tunnels), there is one rule per protected network and port, scoped to the tunnel's interface and narrowed to the filter's `dst_cidr` when it has one. The rules sit in their own `game_inline` chain at forward priority 20. That is after the `forward` and `forwarded_hosts` chains, so a packet the existing forwarding rules drop never reaches the agent.
+For each customer tunnel built on the node (not return-only tunnels), there is one rule per protected network and port, scoped to the tunnel's interface and narrowed to the filter's `dst_cidr` when it has one. The rules sit in their own `game_inline` chain at forward priority 20. That is after the `forward` and `forwarded_hosts` chains, so a packet the existing forwarding rules drop never reaches the agent.
 
 Each queued packet goes through the same game-filter logic `decide` uses:
 
@@ -24,6 +24,14 @@ Each queued packet goes through the same game-filter logic `decide` uses:
 - Packets no filter is bound to, and packets the agent cannot read, are accepted.
 
 Drops and challenges count in the stage counters and the per-filter game stats, and strike the source's reputation, as they do through `decide`.
+
+## Port-forwarding tunnels
+
+A port-forwarding tunnel translates its public address to a backend address in 198.18.0.0/15 before packets reach the forward hook. Its queue rules therefore match the backend address, and only the ports the tunnel forwards. The agent rewrites each queued packet's destination back to the public address before judging it, so filters, reputation and counters all work on the address the customer configured.
+
+Challenge replies need one extra rule. The agent sends them from the public address with packet mark 23579 (0x5c1b), and a `challenge_out` rule leaves marked packets out of connection tracking. Without it the kernel tracks the challenge as a new connection from the public address, takes the client's answer for a reply to it, and never translates the answer to the backend. The rule is rendered only when a port-forwarding tunnel has an inline filter. Setting the mark needs `CAP_NET_ADMIN`, which inline enforcement already has.
+
+Passive discovery (`-discovery-interfaces`) handles these tunnels the same way: packets on the tunnel carry the backend address, and discovered ports are reported under the public address, limited to the forwarded ports.
 
 ## Failing open
 
