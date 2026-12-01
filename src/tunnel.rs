@@ -633,17 +633,35 @@ pub fn inline_filters(games: &[GameFilter]) -> Vec<&GameFilter> {
 /// a stopped or restarting agent costs filtering, not the customers' traffic.
 pub fn inline_commands(prog: &Program, queue: u16) -> Result<Vec<String>> {
     let filters = inline_filters(&prog.games);
-    let mut rows: Vec<_> = prog
-        .tunnels
-        .iter()
-        .filter(|t| t.port_forward.is_none() && carries_replies(t))
-        .collect();
+    let mut rows: Vec<_> = prog.tunnels.iter().filter(|t| carries_replies(t)).collect();
     rows.sort_by_key(|t| &t.id);
     let mut lines = Vec::new();
+    let mut forwarding = false;
     for t in rows {
         let name = interface_name(&t.id)?;
         for net in nets(&t.prefixes)? {
             for g in &filters {
+                // A port-forwarding tunnel's packets reach the forward hook already translated,
+                // so they are matched by the backend address, on the ports the tunnel forwards.
+                if let Some(forward) = &t.port_forward {
+                    let bound = g.dst_cidr.is_empty()
+                        || g.dst_cidr
+                            .parse::<IpNet>()
+                            .map_err(|e| format!("game filter {}: {e}", g.id))?
+                            .contains(&net);
+                    if !bound || !forward.ports.iter().any(|p| i64::from(*p) == g.dport) {
+                        continue;
+                    }
+                    let line = format!(
+                        "nft add rule inet scrubline game_inline oifname \"{name}\" ip daddr {}/32 udp dport {} queue num {queue} bypass",
+                        forward.backend, g.dport
+                    );
+                    if !lines.contains(&line) {
+                        lines.push(line);
+                    }
+                    forwarding = true;
+                    continue;
+                }
                 let target = if g.dst_cidr.is_empty() {
                     Some(net)
                 } else {
@@ -671,6 +689,12 @@ pub fn inline_commands(prog: &Program, queue: u16) -> Result<Vec<String>> {
                 }
             }
         }
+    }
+    if forwarding {
+        lines.push(format!(
+            "nft add rule inet scrubline challenge_out meta mark {} notrack",
+            crate::inline::REPLY_MARK
+        ));
     }
     Ok(lines)
 }

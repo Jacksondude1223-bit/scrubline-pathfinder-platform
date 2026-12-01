@@ -94,10 +94,117 @@ fn only_enforcing_udp_profiles_on_a_port_are_queued() {
     assert_eq!(
         tunnel::inline_commands(&prog, 3).unwrap(),
         vec![
+            "nft add rule inet scrubline game_inline oifname \"scr-fwd\" ip daddr 198.18.0.2/32 udp dport 19132 queue num 3 bypass",
             "nft add rule inet scrubline game_inline oifname \"scr-game\" ip daddr 203.0.113.0/24 udp dport 19132 queue num 3 bypass",
             "nft add rule inet scrubline game_inline oifname \"scr-game\" ip daddr 203.0.113.0/24 udp dport 27015 queue num 3 bypass",
+            "nft add rule inet scrubline challenge_out meta mark 23579 notrack",
         ]
     );
+}
+
+fn forwarding(games: Vec<GameFilter>) -> Program {
+    let mut prog = program(games);
+    prog.prefixes.push("198.51.100.7/32".into());
+    prog.tunnels.push(NodeTunnel {
+        local: "198.51.100.7".into(),
+        port_forward: Some(PortForward {
+            backend: "198.18.0.2".parse().unwrap(),
+            ports: vec![19132, 27016],
+        }),
+        ..tunnel("fwd", &["198.51.100.7/32"])
+    });
+    prog
+}
+
+#[test]
+fn a_port_forwarding_tunnel_is_queued_by_its_backend_on_the_ports_it_forwards() {
+    let mut bound = game("src", "udp", 27016, "a2s");
+    bound.dst_cidr = "198.51.100.7/32".into();
+    let mut elsewhere = game("other", "udp", 27016, "a2s");
+    elsewhere.dst_cidr = "203.0.113.9/32".into();
+    let prog = forwarding(vec![
+        game("mc", "udp", 19132, "raknet"),
+        bound,
+        elsewhere,
+        game("closed", "udp", 7777, "raknet"),
+    ]);
+    let lines = tunnel::inline_commands(&prog, 3).unwrap();
+    assert_eq!(
+        lines,
+        vec![
+            "nft add rule inet scrubline game_inline oifname \"scr-fwd\" ip daddr 198.18.0.2/32 udp dport 19132 queue num 3 bypass",
+            "nft add rule inet scrubline game_inline oifname \"scr-fwd\" ip daddr 198.18.0.2/32 udp dport 27016 queue num 3 bypass",
+            "nft add rule inet scrubline game_inline oifname \"scr-game\" ip daddr 203.0.113.0/24 udp dport 19132 queue num 3 bypass",
+            "nft add rule inet scrubline game_inline oifname \"scr-game\" ip daddr 203.0.113.9/32 udp dport 27016 queue num 3 bypass",
+            "nft add rule inet scrubline game_inline oifname \"scr-game\" ip daddr 203.0.113.0/24 udp dport 7777 queue num 3 bypass",
+            "nft add rule inet scrubline challenge_out meta mark 23579 notrack",
+        ]
+    );
+    let desired = provision::Desired {
+        lines,
+        ..Default::default()
+    };
+    let pass = provision::plan(&desired, &provision::Observed::default()).unwrap();
+    assert!(pass
+        .nft
+        .contains("type filter hook output priority raw; policy accept;"));
+    assert!(pass
+        .nft
+        .contains("add rule inet scrubline challenge_out meta mark 23579 notrack\n"));
+    for bad in [
+        "nft add rule inet scrubline challenge_out meta mark 1 notrack",
+        "nft add rule inet scrubline challenge_out meta mark 23579 drop",
+        "nft add rule inet scrubline challenge_out notrack",
+    ] {
+        let desired = provision::Desired {
+            lines: vec![bad.into()],
+            ..Default::default()
+        };
+        assert!(
+            provision::plan(&desired, &provision::Observed::default()).is_err(),
+            "{bad}"
+        );
+    }
+    // Without a forwarding tunnel in play nothing is left out of connection tracking.
+    let plain = program(vec![game("mc", "udp", 19132, "raknet")]);
+    assert!(!tunnel::inline_commands(&plain, 3)
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("notrack")));
+}
+
+#[test]
+fn forwarded_packets_are_judged_and_challenged_under_the_public_address() {
+    let mut src = game("src", "udp", 27016, "a2s");
+    src.dst_cidr = "198.51.100.7/32".into();
+    let mut pipe = Pipeline::new(forwarding(vec![src, game("mc", "udp", 19132, "raknet")]));
+    let query = b"\xff\xff\xff\xffTSource Engine Query\0";
+    // As the forward hook sees it: already translated to the backend.
+    let mut f = inline::flow(&udp("192.0.2.5", "198.18.0.2", 50000, 27016, query)).unwrap();
+    assert!(pipe.forwarded_destination(&mut f));
+    assert_eq!(f.dst_ip, "198.51.100.7");
+    let d = pipe.inline_game(&f, T0);
+    assert_eq!(d.action, "challenge", "{}", d.reason);
+    let reply = inline::reply_packet(&f, &d.reply).unwrap();
+    let (p, _) = packet::parse(&reply);
+    assert_eq!(p.src, Some("198.51.100.7".parse().unwrap()));
+    assert_eq!((p.sport, p.dport), (27016, 50000));
+    let mut answered = query.to_vec();
+    answered.extend_from_slice(&d.reply[5..9]);
+    let mut f = inline::flow(&udp("192.0.2.5", "198.18.0.2", 50000, 27016, &answered)).unwrap();
+    pipe.forwarded_destination(&mut f);
+    assert_eq!(pipe.inline_game(&f, T0 + 10).action, "permit");
+    // The handshake gate works through the translation too.
+    let mut stranger =
+        inline::flow(&udp("192.0.2.6", "198.18.0.2", 50000, 19132, &[0x84, 0])).unwrap();
+    pipe.forwarded_destination(&mut stranger);
+    assert_eq!(pipe.inline_game(&stranger, T0).action, "drop");
+    // A backend port the tunnel does not forward, and any other address, are left alone.
+    let mut closed = inline::flow(&udp("192.0.2.6", "198.18.0.2", 50000, 7777, &[1])).unwrap();
+    assert!(!pipe.forwarded_destination(&mut closed));
+    let mut other = inline::flow(&udp("192.0.2.6", "203.0.113.10", 50000, 19132, &[1])).unwrap();
+    assert!(!pipe.forwarded_destination(&mut other));
+    assert_eq!(other.dst_ip, "203.0.113.10");
 }
 
 #[test]
@@ -435,4 +542,94 @@ fn a_stuck_agent_fails_open_once_its_queue_is_full() {
         received += 1;
     }
     assert!(received >= 50, "only {received} of {total} were forwarded");
+}
+
+/// Port forwarding through the real kernel: the client talks to the public address, netfilter
+/// translates it to the backend, the queue sees the backend, and the reader judges it under the
+/// public address. The challenge leaves from the public address outside connection tracking, so
+/// the client's answer is translated like any new packet and reaches the backend. Without the
+/// notrack rule the answer is taken for a reply to the challenge and never translated.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root in an isolated network namespace with 192.0.2.10, 198.51.100.7 and 198.18.0.2 on lo, DNAT of udp 198.51.100.7:27016 to 198.18.0.2, an NFQUEUE rule for udp to 198.18.0.2:27016 on queue 7 and raw-table notrack for mark 0x5c1b; run alone"]
+fn a_forwarded_query_is_challenged_from_the_public_address_and_then_reaches_the_backend() {
+    use std::{
+        net::UdpSocket,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    let mut src = game("src", "udp", 27016, "a2s");
+    src.dst_cidr = "198.51.100.7/32".into();
+    let pipe = Arc::new(Mutex::new(Pipeline::new(forwarding(vec![src]))));
+    let status = Arc::new(Mutex::new(inline::Status::default()));
+    {
+        let pipe = pipe.clone();
+        let status = status.clone();
+        std::thread::spawn(move || {
+            inline::run(
+                7,
+                |flows, now| {
+                    let mut p = pipe.lock().unwrap();
+                    flows
+                        .iter_mut()
+                        .map(|f| match f {
+                            None => Verdict::Accept,
+                            Some(f) => {
+                                p.forwarded_destination(f);
+                                let d = p.inline_game(f, now);
+                                match d.action.as_str() {
+                                    "drop" => Verdict::Drop,
+                                    "challenge" => Verdict::Challenge(d.reply),
+                                    _ => Verdict::Accept,
+                                }
+                            }
+                        })
+                        .collect()
+                },
+                |s| *status.lock().unwrap() = s.clone(),
+            )
+        });
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        status.lock().unwrap().active,
+        "{:?}",
+        status.lock().unwrap()
+    );
+    assert_eq!(status.lock().unwrap().error, None);
+    let client = UdpSocket::bind("192.0.2.10:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let server = UdpSocket::bind("198.18.0.2:27016").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_millis(700)))
+        .unwrap();
+    let query = b"\xff\xff\xff\xffTSource Engine Query\0";
+    let mut buffer = [0u8; 256];
+
+    client.send_to(query, "198.51.100.7:27016").unwrap();
+    let (n, from) = client.recv_from(&mut buffer).unwrap();
+    assert_eq!(from.to_string(), "198.51.100.7:27016");
+    assert_eq!(&buffer[..5], b"\xff\xff\xff\xffA");
+    assert_eq!(n, 9);
+    let cookie = buffer[5..9].to_vec();
+    assert!(
+        server.recv_from(&mut [0u8; 256]).is_err(),
+        "the unverified query reached the backend"
+    );
+
+    let mut answered = query.to_vec();
+    answered.extend(cookie);
+    client.send_to(&answered, "198.51.100.7:27016").unwrap();
+    let (n, peer) = server
+        .recv_from(&mut buffer)
+        .expect("the answered query never reached the backend");
+    assert_eq!(&buffer[..n], &answered[..]);
+    assert_eq!(peer.ip().to_string(), "192.0.2.10");
+    // The backend's answer goes back to the client from the public address.
+    server.send_to(b"\xff\xff\xff\xffIinfo", peer).unwrap();
+    let (n, from) = client.recv_from(&mut buffer).unwrap();
+    assert_eq!(from.to_string(), "198.51.100.7:27016");
+    assert_eq!(&buffer[..n], b"\xff\xff\xff\xffIinfo");
 }

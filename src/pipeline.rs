@@ -1915,13 +1915,35 @@ impl Pipeline {
         bytes: &[u8],
         now: i64,
     ) -> Option<bool> {
-        let flow = crate::discovery_capture::flow(bytes)?;
-        let address = match direction {
-            crate::discovery_capture::Direction::ToOrigin => &flow.dst_ip,
-            crate::discovery_capture::Direction::FromOrigin => &flow.src_ip,
+        let mut flow = crate::discovery_capture::flow(bytes)?;
+        let to_origin = matches!(direction, crate::discovery_capture::Direction::ToOrigin);
+        let mut address = if to_origin {
+            &flow.dst_ip
+        } else {
+            &flow.src_ip
         }
         .parse::<std::net::IpAddr>()
         .ok()?;
+        // A port-forwarding tunnel carries its packets to and from the backend address the public
+        // one is translated to, so the service is recorded under the public address its clients
+        // use, and only on the ports the tunnel forwards.
+        if let Some((forward, public)) = self.program.tunnels.iter().find_map(|tunnel| {
+            let forward = tunnel.port_forward.as_ref()?;
+            (tunnel.interface == interface).then(|| (forward, tunnel.local.clone()))
+        }) {
+            let port = if to_origin { flow.dport } else { flow.sport };
+            if address != std::net::IpAddr::V4(forward.backend)
+                || !forward.ports.iter().any(|p| i64::from(*p) == port)
+            {
+                return Some(false);
+            }
+            address = public.parse().ok()?;
+            if to_origin {
+                flow.dst_ip = public;
+            } else {
+                flow.src_ip = public;
+            }
+        }
         let owned = self
             .prefixes
             .iter()
@@ -1955,6 +1977,29 @@ impl Pipeline {
     /// judges it, with the source's standing: a source in the penalty box is dropped, a trusted
     /// one skips the gate but is still held to the protocol's framing. An on-demand tunnel under
     /// its thresholds only watches, as `decide` does. Whatever no filter is bound to passes.
+    /// Rewrites a queued packet's destination from a port-forwarding tunnel's backend address to
+    /// the public address it was sent to, which is the one filters, prefixes and reputation know.
+    /// Backends are unique across a policy and outside every protected prefix, so the address
+    /// alone names the tunnel. Says whether it rewrote anything.
+    pub fn forwarded_destination(&self, f: &mut Flow) -> bool {
+        let Ok(dst) = f.dst_ip.parse::<std::net::Ipv4Addr>() else {
+            return false;
+        };
+        let public = self.program.tunnels.iter().find_map(|t| {
+            let forward = t.port_forward.as_ref()?;
+            (forward.backend == dst && forward.ports.iter().any(|p| i64::from(*p) == f.dport))
+                .then(|| t.local.clone())
+        });
+        match public {
+            Some(public) => {
+                f.dst_ip = public;
+                // The packet as captured still names the backend, so nothing may re-read it.
+                f.packet.clear();
+                true
+            }
+            None => false,
+        }
+    }
     pub fn inline_game(&mut self, f: &Flow, now: i64) -> Decision {
         let pps = f.pps.max(0) as u64;
         let owner = f.dst_ip.parse::<IpAddr>().ok().and_then(|a| {

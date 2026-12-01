@@ -91,7 +91,13 @@ pub struct DiscoveredPort {
     /// What the server said about itself in its latest reply, when the protocol carries it: an
     /// A2S_INFO answer or a RakNet unconnected pong. Absent from older nodes, for unclassified
     /// ports, and for A2S ports that have only answered with a challenge so far.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// On the wire as `server_info`: the panel keeps its own, differently shaped `metadata`
+    /// from active probing on these rows, and rejects one that does not match its schema.
+    #[serde(
+        default,
+        rename = "server_info",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub metadata: Option<GameMetadata>,
     /// Whether automatic filtering may install the protocol's game filter here, decided from the
     /// metadata. Set by the control plane when it serves discoveries, never by nodes.

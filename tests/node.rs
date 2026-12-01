@@ -1099,7 +1099,7 @@ fn learns_the_query_port_and_scopes_it_to_the_owning_service() {
     // A challenge alone names no game and no game port.
     assert_eq!(rows[0]["auto_filter"]["eligible"], false, "{rows:?}");
     assert_eq!(rows[0]["auto_filter"]["profile"], "a2s");
-    assert!(rows[0].get("metadata").is_none(), "{rows:?}");
+    assert!(rows[0].get("server_info").is_none(), "{rows:?}");
     // The client answers the challenge, and the server describes itself: its game traffic is on
     // 27015, so 27016 is a dedicated query port.
     let mut answered = request.clone();
@@ -1111,10 +1111,10 @@ fn learns_the_query_port_and_scopes_it_to_the_owning_service() {
     fabric.heartbeat(pipe.stats(at + 2000), Value::Null);
     let rows = discovered(&fabric);
     assert_eq!(
-        rows[0]["metadata"]["game"], "Counter-Strike: Source",
+        rows[0]["server_info"]["game"], "Counter-Strike: Source",
         "{rows:?}"
     );
-    assert_eq!(rows[0]["metadata"]["game_port"], 27015);
+    assert_eq!(rows[0]["server_info"]["game_port"], 27015);
     assert_eq!(rows[0]["auto_filter"]["eligible"], true, "{rows:?}");
     for (index, (_, id)) in fabric.tenants.iter().enumerate() {
         let (_, issued) = call(

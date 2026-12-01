@@ -117,6 +117,9 @@ table inet scrubline {
 \tchain game_inline {
 \t\ttype filter hook forward priority 20; policy accept;
 \t}
+\tchain challenge_out {
+\t\ttype filter hook output priority raw; policy accept;
+\t}
 \tchain input {
 \t\ttype filter hook input priority 0; policy accept;
 \t}
@@ -275,6 +278,10 @@ fn rule(words: &[&str]) -> bool {
             && port.parse::<u16>().is_ok_and(|p| p > 0)
             && number(queue)
             && queue.parse::<u16>().is_ok();
+    }
+    // The agent's own challenge replies stay out of connection tracking.
+    if let ["challenge_out", "meta", "mark", mark, "notrack"] = words {
+        return *mark == crate::inline::REPLY_MARK.to_string();
     }
     if let ["forwarded_hosts", rest @ ..] = words {
         return match rest {

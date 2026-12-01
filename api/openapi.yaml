@@ -1093,7 +1093,7 @@ paths:
                         first_seen_ms: {type: integer}
                         last_seen_ms: {type: integer}
                         confirmations: {type: integer}
-                        metadata:
+                        server_info:
                           type: object
                           description: What the server said about itself in its latest reply (an A2S_INFO answer or a RakNet pong). Absent for unclassified ports and for A2S ports that have only answered with a challenge. Strings are printable and at most 64 characters.
                           properties:

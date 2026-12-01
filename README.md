@@ -2021,7 +2021,7 @@ ports as unclassified.
 tenant's protected addresses. It reports destination addresses, port, protocol, observation times,
 and counts. Deployments using interface counters alone need an inbound and return packet or flow feed.
 
-Each entry also carries what the server said about itself, `metadata`, and an `auto_filter`
+Each entry also carries what the server said about itself, `server_info`, and an `auto_filter`
 decision based on it. The packet signature only says a port speaks A2S or RakNet. The metadata
 says which game it is and where its game traffic goes:
 
