@@ -60,6 +60,7 @@ fn go_shape(mut stats: Value) -> Value {
     top.remove("icmp");
     let ml = top["ml"].as_object_mut().unwrap();
     for key in [
+        "wide",
         "observed",
         "http_ready",
         "http_scored",

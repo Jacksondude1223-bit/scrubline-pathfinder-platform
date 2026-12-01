@@ -567,6 +567,32 @@ and no known-good sample. A model published before that was measured has a
 `max_cut` of 0 and never tightens. `"probing": "ignore"` keeps the thresholds
 where they are.
 
+### The wide flow model
+
+The flow model sees seven things about a flow: its packet rate, whether it is TCP, UDP or ICMP,
+whether it is a SYN, and its two ports. A flood whose sources each send at a player's rate, from
+a player's kind of port, to the game's own port looks the same as the players to it.
+
+Training also fits a **wide** flow model to the same samples. It sees those seven and seventeen
+more: the ACK, RST and FIN flags, whether each port is under 1024, the packet's length (or the
+size its bit and packet rates imply), its TTL, whether it carries a payload and how large, how
+much of the payload is printable text and how much is one repeated byte, whether it is a
+fragment, the TCP window, and a non-zero DSCP. A field a record does not carry is marked as
+missing, so it is not read as a small value. Its fit weighs clean and attack samples equally
+however many there are of each, and its threshold is the one asked for, raised when that is what
+the false-positive limit takes.
+
+It is published, as `wide` inside the model, only when it is no step back on the samples held
+out: within the false-positive limit, catching at least as much of the attacks as the flow
+model, and dropping no known-good sample. Otherwise it is left out and nothing changes. A node
+that knows the wide model judges flows with it in the flow model's place, reports `"wide": true`
+in its `ml` stats, and tightens it under probing like the others. An older node ignores it and
+keeps the flow model, so a fleet can be upgraded node by node. `POST /v1/ml/score` says which
+model scored a flow. The flow model's own fit is unchanged.
+
+The extra features only help when the samples carry them. Samples that state only rates,
+protocol, ports and flags give the wide model little more to go on than the flow model has.
+
 Train with labelled samples, then nodes pull both models on their next poll.
 An HTTP sample is a TCP flow whose `payload` is the request, base64-encoded as
 any payload is; [`configs/ml.samples.json`](configs/ml.samples.json) has both

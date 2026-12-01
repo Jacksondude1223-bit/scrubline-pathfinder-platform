@@ -352,6 +352,13 @@ same. `max_cut` is how far under its threshold a node may hold the model while
 a target is being probed: 0.1 or 0.2 if it stays within the limit and clear of
 every known-good sample there, otherwise 0, so a forced model never tightens.
 
+A trained model may also carry `wide`, a second flow model that sees more of
+each flow (flags, port classes, packet length, TTL, payload, fragments, window
+and DSCP). It is present only when it stays within the false-positive limit on
+the held-out samples, catches at least as much there as the flow model, and
+drops no known-good sample. Nodes that know it judge flows with it; older nodes
+ignore it. See "The wide flow model" in the README.
+
 Scoring a flow that carries HTTP shows both models' verdicts, the request
 model's request by request:
 

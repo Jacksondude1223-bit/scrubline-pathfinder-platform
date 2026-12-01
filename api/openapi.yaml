@@ -898,6 +898,10 @@ paths:
               schema:
                 type: object
                 properties:
+                  model:
+                    type: string
+                    enum: [flow, wide]
+                    description: The model that scored the flow, the one a node would judge it with.
                   score:
                     type: number
                   label:
@@ -2759,6 +2763,16 @@ components:
             holds clean and attack HTTP samples both.
           allOf:
           - $ref: '#/components/schemas/MLModel'
+        wide:
+          description: The wide flow model, fitted to the same samples as the flow model with more of each
+            flow in view (other TCP flags, port classes, packet length, TTL, payload size and makeup,
+            fragments, window and DSCP). It holds 24 weights. Its threshold is the one asked for, raised a
+            twentieth at a time, up to 0.95, when that is what keeping to the false-positive limit takes. Present only when it stays within
+            that limit on the samples held out, catches at least as much of the attacks there as the flow
+            model, and drops no known-good sample. A node that knows it judges flows with it in the flow
+            model's place; an older node ignores it.
+          allOf:
+          - $ref: '#/components/schemas/MLModel'
     Sample:
       type: object
       required:
@@ -3375,6 +3389,9 @@ components:
           type: integer
           description: Flows scored at or above the threshold and let through, because the policy has the
             models observe.
+        wide:
+          type: boolean
+          description: Whether the wide flow model judges flows in the flow model's place.
         http_ready:
           type: boolean
         http_scored:

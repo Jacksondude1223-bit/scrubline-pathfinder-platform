@@ -7,6 +7,9 @@ use crate::{httpfilter, model::Flow, Result};
 use serde::{Deserialize, Serialize};
 pub const FEATURE_COUNT: usize = 7;
 pub const REQUEST_FEATURES: usize = 17;
+/// What the wide flow model sees: the flow model's seven features and what else a flow record
+/// carries of its packets.
+pub const WIDE_FEATURES: usize = 24;
 pub const MAX_PORT: i64 = 65535;
 /// The share of the clean samples it is measured on that a model may drop and still be published,
 /// unless a training request sets its own.
@@ -52,8 +55,21 @@ pub struct Model {
     /// and `validation` count requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http: Option<Box<Model>>,
+    /// The wide flow model, fitted to the same samples as the flow model with more of each flow
+    /// in view, and published only when it catches at least as much on the samples held out
+    /// while staying within the false-positive limit. A node that knows it judges flows with it
+    /// in the flow model's place; one that does not ignores it and keeps the flow model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wide: Option<Box<Model>>,
 }
 impl Model {
+    /// The model that judges flows: the wide one when it is fitted, or else this one.
+    pub fn judging(&self) -> &Model {
+        match self.wide.as_deref() {
+            Some(w) if w.ready && w.weights.len() == WIDE_FEATURES => w,
+            _ => self,
+        }
+    }
     /// Whether either model is fitted, so there is something for a node to install.
     pub fn usable(&self) -> bool {
         self.ready || self.http.as_ref().is_some_and(|h| h.ready)
@@ -157,6 +173,61 @@ pub fn features(f: &Flow) -> [f64; FEATURE_COUNT] {
         f.sport.clamp(0, MAX_PORT) as f64 / MAX_PORT as f64,
     ]
 }
+/// The wide model's view of a flow. A field a record does not carry is zero, beside a feature
+/// saying whether it was there, so a missing length is not read as a small packet.
+pub fn wide_features(f: &Flow) -> [f64; WIDE_FEATURES] {
+    let bit = |b: bool| if b { 1.0 } else { 0.0 };
+    let size = |n: f64| n.clamp(0.0, 65_535.0).ln_1p() / 65_536f64.ln();
+    let flags = crate::packet::tcp_flags(&f.flags).unwrap_or(0);
+    let set = |flag: u16| bit(flags & flag != 0);
+    // The packet's size as the record states it, or as its rates imply.
+    let length = f
+        .length
+        .map(f64::from)
+        .or_else(|| (f.bps > 0 && f.pps > 0).then(|| f.bps as f64 / 8.0 / f.pps as f64));
+    let sample = &f.payload[..f.payload.len().min(64)];
+    let share = |count: usize| {
+        if sample.is_empty() {
+            0.0
+        } else {
+            count as f64 / sample.len() as f64
+        }
+    };
+    let narrow = features(f);
+    [
+        narrow[0],
+        narrow[1],
+        narrow[2],
+        narrow[3],
+        narrow[4],
+        narrow[5],
+        narrow[6],
+        set(crate::packet::ACK),
+        set(crate::packet::RST),
+        set(crate::packet::FIN),
+        bit((1..1024).contains(&f.sport)),
+        bit((1..1024).contains(&f.dport)),
+        bit(length.is_some()),
+        length.map_or(0.0, size),
+        bit(f.ttl.is_some()),
+        f.ttl.map_or(0.0, |t| f64::from(t) / 255.0),
+        bit(f.has_payload || !f.payload.is_empty()),
+        size(f.payload.len() as f64),
+        // Text protocols are mostly printable; padding and amplified junk mostly are not.
+        share(
+            sample
+                .iter()
+                .filter(|b| b.is_ascii_graphic() || **b == b' ')
+                .count(),
+        ),
+        // A payload of one repeated byte is a generator's, not an application's.
+        share(sample.iter().filter(|b| Some(*b) == sample.first()).count()),
+        bit(f.fragment),
+        bit(f.window.is_some()),
+        f.window.map_or(0.0, |w| f64::from(w) / 65_535.0),
+        bit(f.dscp.is_some_and(|d| d != 0)),
+    ]
+}
 // Scored per request the layer-7 rules allow, so it must not allocate either.
 pub fn request_features(r: &Request, pps: i64) -> [f64; REQUEST_FEATURES] {
     let bit = |b: bool| if b { 1.0 } else { 0.0 };
@@ -197,11 +268,18 @@ fn sigmoid(z: f64) -> f64 {
 fn dot(w: &[f64], x: &[f64]) -> f64 {
     w.iter().zip(x).map(|(w, x)| w * x).sum()
 }
+/// A flow's score by a flow model, the seven-feature one or the wide one, told apart by how many
+/// weights it holds. A model of any other shape scores nothing.
 pub fn score(m: &Model, f: &Flow) -> f64 {
-    if !m.ready || m.weights.len() != FEATURE_COUNT {
+    if !m.ready {
         return 0.0;
     }
-    let s = sigmoid(dot(&m.weights, &features(f)) + m.bias);
+    let z = match m.weights.len() {
+        FEATURE_COUNT => dot(&m.weights, &features(f)),
+        WIDE_FEATURES => dot(&m.weights, &wide_features(f)),
+        _ => return 0.0,
+    };
+    let s = sigmoid(z + m.bias);
     if s.is_nan() {
         0.0
     } else {
@@ -271,6 +349,24 @@ fn fit<const N: usize>(
         ready: true,
         ..Default::default()
     };
+    measure(&mut model, fit, holdout, threshold, limit);
+    Ok(model)
+}
+/// Measures a fitted model on `holdout`, or on `fit` when nothing is held out, at `threshold`:
+/// how well it separates attacks from clean traffic, how much of the clean traffic it drops, and
+/// how far under the threshold it can go while that stays within `limit`.
+fn measure<const N: usize>(
+    model: &mut Model,
+    fit: &[([f64; N], i64)],
+    holdout: &[([f64; N], i64)],
+    threshold: f64,
+    limit: f64,
+) {
+    model.threshold = threshold;
+    model.precision = 0.0;
+    model.recall = 0.0;
+    model.false_positive_rate = 0.0;
+    model.max_cut = 0.0;
     let scored = if holdout.is_empty() { fit } else { holdout };
     let (mut correct, mut tp, mut fp, mut fn_) = (0, 0, 0, 0);
     for (x, label) in scored {
@@ -310,6 +406,105 @@ fn fit<const N: usize>(
             model.max_cut = cut;
         }
     }
+}
+/// The threshold a fitted model keeps to `limit` at: `from`, the one asked for, or the first
+/// above it, a twentieth at a time up to 0.95, at which it drops no more than `limit` of the
+/// clean samples it is measured on. It is only ever raised: a handful of held-out samples is
+/// not grounds to drop more than the operator asked for. None when even the highest drops more,
+/// or there is no clean sample to measure it on.
+fn lowest_threshold<const N: usize>(
+    model: &Model,
+    scored: &[([f64; N], i64)],
+    limit: f64,
+    from: f64,
+) -> Option<f64> {
+    let clean: Vec<f64> = scored
+        .iter()
+        .filter(|(_, label)| *label == 0)
+        .map(|(x, _)| sigmoid(dot(&model.weights, x) + model.bias))
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    std::iter::once(from)
+        .chain(
+            (1..=19)
+                .map(|step| f64::from(step) * 0.05)
+                .filter(|at| *at > from),
+        )
+        .find(|at| clean.iter().filter(|s| **s >= *at).count() as f64 / clean.len() as f64 <= limit)
+}
+/// Fits the wide model. Unlike the flow model's fit, which is kept as it is so its weights stay
+/// comparable across versions, this one weighs the two classes equally however many samples each
+/// has, visits the samples in a different order each epoch, shrinks its weights a little so no
+/// one feature carries a verdict alone, and raises its threshold above the one asked for when
+/// that is what keeping to the false-positive limit takes.
+fn fit_wide(
+    fit: &[([f64; WIDE_FEATURES], i64)],
+    holdout: &[([f64; WIDE_FEATURES], i64)],
+    epochs: i64,
+    lr: f64,
+    threshold: f64,
+    limit: f64,
+) -> Result<Model> {
+    const DECAY: f64 = 1e-4;
+    let attacks = fit.iter().filter(|(_, label)| *label == 1).count();
+    let clean = fit.len() - attacks;
+    let weight = |label: i64| {
+        let of = if label == 1 { attacks } else { clean };
+        if attacks == 0 || clean == 0 {
+            1.0
+        } else {
+            fit.len() as f64 / (2.0 * of as f64)
+        }
+    };
+    let mut weights = vec![0.0; WIDE_FEATURES];
+    let mut bias = 0.0;
+    let mut loss = 0.0;
+    let mut order: Vec<usize> = (0..fit.len()).collect();
+    // A fixed seed: the same samples always fit the same model.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..epochs {
+        for i in (1..order.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            order.swap(i, ((state >> 33) % (i as u64 + 1)) as usize);
+        }
+        loss = 0.0;
+        for &i in &order {
+            let (x, label) = &fit[i];
+            let p = sigmoid(dot(&weights, x) + bias);
+            let y = *label as f64;
+            let w = weight(*label);
+            let err = w * (p - y);
+            loss += -w
+                * (y * p.clamp(1e-9, 1.0 - 1e-9).ln()
+                    + (1.0 - y) * (1.0 - p).clamp(1e-9, 1.0 - 1e-9).ln());
+            for (w, x) in weights.iter_mut().zip(x) {
+                *w -= lr * (err * x + DECAY * *w);
+            }
+            bias -= lr * err;
+        }
+        loss /= fit.len() as f64;
+    }
+    if weights.iter().chain([&bias, &loss]).any(|v| !v.is_finite()) {
+        return Err("training the wide model diverged (try a smaller lr)".into());
+    }
+    let mut model = Model {
+        weights,
+        bias,
+        threshold,
+        epochs,
+        loss,
+        samples: fit.len() + holdout.len(),
+        validation: holdout.len(),
+        ready: true,
+        ..Default::default()
+    };
+    let scored = if holdout.is_empty() { fit } else { holdout };
+    let chosen = lowest_threshold(&model, scored, limit, threshold).unwrap_or(threshold);
+    measure(&mut model, fit, holdout, chosen, limit);
     Ok(model)
 }
 /// Holds a fitted model to what it must not drop before it is published: no more than `limit`
@@ -350,6 +545,24 @@ pub fn vet(m: &mut Model, samples: &[Sample], limit: f64) -> Result<()> {
         }
         model.max_cut = f64::from(steps) * PROBE_MARGIN;
     };
+    // The wide model stands in for the flow model on a node, so it is held to the known-good
+    // samples the same way. One it would drop does not stop the flow model being published: the
+    // wide model is left out instead, and nodes judge with the flow model as before.
+    if let Some(w) = m.wide.as_deref_mut().filter(|w| w.ready) {
+        let mut dropped = false;
+        for s in samples.iter().filter(|s| s.known_good) {
+            let wide = score(w, &s.flow);
+            dropped |= wide >= w.threshold;
+            let mut steps = (w.max_cut / PROBE_MARGIN).round() as u8;
+            while steps > 0 && wide >= w.threshold - f64::from(steps) * PROBE_MARGIN {
+                steps -= 1;
+            }
+            w.max_cut = f64::from(steps) * PROBE_MARGIN;
+        }
+        if dropped {
+            m.wide = None;
+        }
+    }
     for (i, s) in samples.iter().enumerate().filter(|(_, s)| s.known_good) {
         if m.ready {
             let flow = score(m, &s.flow);
@@ -424,6 +637,28 @@ pub fn train(
     } else {
         fit(&rows, &holdout, epochs, lr, threshold, limit)?
     };
+    // The wide model is fitted to the same samples, split the same way, and takes the flow
+    // model's place only if it is no step back: within the limit on the clean samples it was
+    // measured on, and catching at least as much of the attacks there. It needs both kinds of
+    // sample to weigh one against the other.
+    let both = |label| flows.iter().any(|s| s.label == label);
+    if model.ready && both(0) && both(1) {
+        let (mut rows, mut holdout) = (Vec::new(), Vec::new());
+        for (i, s) in flows.iter().enumerate() {
+            let row = (wide_features(&s.flow), s.label);
+            if held_out(flows.len(), i) {
+                holdout.push(row);
+            } else {
+                rows.push(row);
+            }
+        }
+        let wide = fit_wide(&rows, &holdout, epochs, lr, threshold, limit)?;
+        let within = wide.false_positive_rate <= limit;
+        let no_worse = wide.recall >= model.recall || model.false_positive_rate > limit;
+        if within && no_worse {
+            model.wide = Some(Box::new(wide));
+        }
+    }
     let labelled = |label| requests.iter().any(|(s, _)| s.label == label);
     if labelled(0) && labelled(1) {
         let (mut rows, mut holdout) = (Vec::new(), Vec::new());
