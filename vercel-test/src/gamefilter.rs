@@ -244,6 +244,14 @@ pub fn unshadowed(bindings: &[Binding]) -> Result<()> {
     }
     Ok(())
 }
+fn a2s_challenge_offset(payload: &[u8]) -> Option<usize> {
+    match payload.get(4) {
+        Some(b'T') if payload.get(5..25) == Some(&b"Source Engine Query\0"[..]) => Some(25),
+        Some(b'U' | b'V') if payload.len() >= 9 => Some(5),
+        _ => None,
+    }
+}
+
 fn framing(p: &Profile, payload: &[u8]) -> Result<()> {
     let n = payload.len() as i64;
     if p.min > 0 && n < p.min {
@@ -277,6 +285,9 @@ fn framing(p: &Profile, payload: &[u8]) -> Result<()> {
         })
     {
         return Err("packet carries none of this protocol's magic sequences".into());
+    }
+    if p.name == "a2s" && a2s_challenge_offset(payload).is_none() {
+        return Err("packet is not a well-formed A2S request".into());
     }
     Ok(())
 }
@@ -593,26 +604,12 @@ impl Engine {
                         r.verdict = "pass".into();
                         r.reason = "handshake in progress".into();
                     }
-                } else if !f
-                    .payload
-                    .get(4)
-                    .is_some_and(|id| [b'T', b'U', b'V'].contains(id))
-                {
-                    r.verdict = "drop".into();
-                    r.reason =
-                        "not a query this protocol challenges, from an unverified source".into();
-                } else {
+                } else if let Some(offset) = a2s_challenge_offset(&f.payload) {
                     let cookie = self.cookie(f, now);
                     let previous = self.cookie(f, now - 120000);
-                    let answers =
-                        |v: &[u8]| bool::from(v.ct_eq(&cookie)) || bool::from(v.ct_eq(&previous));
-                    // A2S_PLAYER and A2S_RULES carry the challenge straight after the header byte.
-                    // A real A2S_INFO carries it after its "Source Engine Query" string, so looking
-                    // only after the header challenged every server-browser query forever.
-                    let valid = f.payload.get(5..9).is_some_and(answers)
-                        || f.payload.get(4) == Some(&b'T')
-                            && f.payload.get(5..25) == Some(&b"Source Engine Query\0"[..])
-                            && f.payload.get(25..29).is_some_and(answers);
+                    let valid = f.payload.get(offset..offset + 4).is_some_and(|value| {
+                        bool::from(value.ct_eq(&cookie)) || bool::from(value.ct_eq(&previous))
+                    });
                     if valid {
                         let tracked = self.admit(key, now, b.idle);
                         r.verdict = "pass".into();
@@ -628,6 +625,9 @@ impl Engine {
                         r.reply = vec![255, 255, 255, 255, b'A'];
                         r.reply.extend(cookie);
                     }
+                } else {
+                    r.verdict = "drop".into();
+                    r.reason = "packet is not a well-formed A2S request".into();
                 }
             }
         }
