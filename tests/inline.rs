@@ -633,3 +633,55 @@ fn a_forwarded_query_is_challenged_from_the_public_address_and_then_reaches_the_
     assert_eq!(from.to_string(), "198.51.100.7:27016");
     assert_eq!(&buffer[..n], b"\xff\xff\xff\xffIinfo");
 }
+
+#[test]
+fn a2s_checks_request_structure_after_admission() {
+    let mut prog = program(vec![game("query", "udp", 27015, "a2s")]);
+    prog.reputation.as_mut().unwrap().penalty_box = false;
+    let mut pipe = Pipeline::new(prog);
+    let query = b"\xff\xff\xff\xffTSource Engine Query\0";
+    let invalid = &query[..10];
+    let client = |payload: &[u8]| {
+        inline::flow(&udp("192.0.2.5", "203.0.113.10", 50000, 27015, payload)).unwrap()
+    };
+
+    let decision = pipe.inline_game(&client(query), T0 + 1);
+    assert_eq!(decision.action, "challenge");
+    let mut answer = query.to_vec();
+    answer.extend_from_slice(&decision.reply[5..9]);
+    assert_eq!(pipe.inline_game(&client(&answer), T0 + 2).action, "permit");
+    assert_eq!(pipe.inline_game(&client(invalid), T0 + 3).action, "drop");
+
+    let mut extra_data = query.to_vec();
+    extra_data.resize(1200, 0);
+    assert_eq!(
+        pipe.inline_game(&client(&extra_data), T0 + 4).action,
+        "permit"
+    );
+    for query_type in [b'U', b'V'] {
+        let mut request = vec![255, 255, 255, 255, query_type];
+        assert_eq!(pipe.inline_game(&client(&request), T0 + 5).action, "drop");
+        request.extend_from_slice(&[255; 4]);
+        assert_eq!(pipe.inline_game(&client(&request), T0 + 6).action, "permit");
+    }
+    let other_port =
+        inline::flow(&udp("192.0.2.5", "203.0.113.10", 50000, 27016, invalid)).unwrap();
+    assert_eq!(pipe.inline_game(&other_port, T0 + 7).action, "permit");
+}
+
+#[test]
+fn a2s_drops_truncated_requests_without_sending_a_challenge() {
+    let mut pipe = Pipeline::new(program(vec![game("query", "udp", 27015, "a2s")]));
+    let query = b"\xff\xff\xff\xffTSource Engine Query\0";
+    let truncated = inline::flow(&udp(
+        "192.0.2.5",
+        "203.0.113.10",
+        50000,
+        27015,
+        &query[..10],
+    ))
+    .unwrap();
+    let decision = pipe.inline_game(&truncated, T0);
+    assert_eq!(decision.action, "drop");
+    assert!(decision.reply.is_empty());
+}
