@@ -1,0 +1,16 @@
+{
+  "local_as": 64520,
+  "router_id": "192.0.2.52",
+  "local_address": "192.0.2.52",
+  "inline_queue": 0,
+  "authorized_prefixes": [
+    "203.0.113.0/24"
+  ],
+  "upstreams": [
+    {
+      "address": "192.0.2.1",
+      "asn": 64521,
+      "maximum_prefixes": 1
+    }
+  ]
+}
