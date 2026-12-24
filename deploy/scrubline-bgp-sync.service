@@ -1,0 +1,25 @@
+[Unit]
+Description=Reconcile Pathfinder protected prefixes and customer BGP peers
+Requires=scrubline-bird.service
+After=scrubline-bird.service
+PartOf=scrubline-bird.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/scrubline/node.env
+ExecStart=/usr/local/libexec/scrubline-bird-reconcile
+Restart=on-failure
+RestartSec=3
+CPUWeight=10
+Nice=10
+MemoryHigh=64M
+MemoryMax=128M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/etc/bird /run /var/lib/scrubline-bgp
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
