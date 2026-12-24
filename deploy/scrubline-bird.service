@@ -1,0 +1,32 @@
+[Unit]
+Description=Pathfinder integrated BIRD routing
+Wants=network-online.target scrubline-node.service scrubline-bgp-sync.service
+After=network-online.target scrubline-node.service
+
+[Service]
+Type=simple
+User=bird
+Group=bird
+RuntimeDirectory=scrubline-bird
+RuntimeDirectoryMode=0750
+ExecStartPre=+/usr/local/libexec/scrubline-bird-reconcile --bootstrap
+ExecStart=/usr/sbin/bird -f -c /etc/bird/scrubline.conf -s /run/scrubline-bird/control.sock
+ExecReload=/usr/sbin/birdc -s /run/scrubline-bird/control.sock configure
+Restart=on-failure
+RestartSec=3
+CPUWeight=10
+Nice=10
+MemoryHigh=128M
+MemoryMax=256M
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/etc/bird /run/scrubline-bird
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
