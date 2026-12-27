@@ -709,6 +709,7 @@ fn format_ports(ports: &[u16]) -> String {
 }
 
 pub fn commands(tunnels: &[NodeTunnel]) -> Result<Vec<String>> {
+    let mut destinations: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let mut rows: Vec<_> = tunnels.iter().collect();
     rows.sort_by_key(|t| &t.id);
     let mut lines = Vec::new();
@@ -781,10 +782,27 @@ pub fn commands(tunnels: &[NodeTunnel]) -> Result<Vec<String>> {
         prefixes.sort();
         for prefix in prefixes {
             let p = prefix.parse::<IpNet>().map_err(|e| e.to_string())?;
+            destinations
+                .entry(p.trunc().to_string())
+                .or_default()
+                .push(name.clone());
             lines.push(format!("ip route replace {} dev {name}", p.trunc()));
         }
         if t.mss_clamp > 0 {
             lines.push(format!("nft add rule inet scrubline forward oifname \"{name}\" tcp flags syn tcp option maxseg size set {}",t.mss_clamp));
+        }
+    }
+    for (prefix, mut devices) in destinations {
+        devices.sort();
+        devices.dedup();
+        if devices.len() > 1 {
+            lines.retain(|line| !line.starts_with(&format!("ip route replace {prefix} dev ")));
+            let hops = devices
+                .iter()
+                .map(|dev| format!("nexthop dev {dev} weight 1"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!("ip route replace {prefix} {hops}"));
         }
     }
     Ok(lines)
