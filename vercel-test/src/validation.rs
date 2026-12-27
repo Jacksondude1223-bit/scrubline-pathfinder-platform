@@ -154,7 +154,7 @@ pub fn policy(p: &Policy) -> Result<()> {
     }
     gamefilter::unshadowed(&gamefilter::compile(&p.games)?)?;
     unique(p.tunnels.iter().map(|t| t.id.as_str()), "tunnels")?;
-    let mut carried = HashSet::new();
+    let mut carried: HashMap<&String, &Tunnel> = HashMap::new();
     let mut ends = HashMap::new();
     let mut dedicated = HashSet::new();
     let mut forwarding_backends = HashSet::new();
@@ -232,8 +232,31 @@ pub fn policy(p: &Policy) -> Result<()> {
             ));
         }
         for prefix in &t.prefixes {
-            if !carried.insert(prefix) {
-                return Err("a prefix has one return path".into());
+            if let Some(other) = carried.insert(prefix, t) {
+                let group = p
+                    .tunnels
+                    .iter()
+                    .filter(|v| v.prefixes.contains(prefix))
+                    .count();
+                if t.tenant.is_empty()
+                    || t.tenant != other.tenant
+                    || t.node.is_empty()
+                    || t.node != other.node
+                    || t.port_forward.is_some()
+                    || other.port_forward.is_some()
+                    || t.standalone
+                    || other.standalone
+                    || t.mitigation == "on_demand"
+                    || other.mitigation == "on_demand"
+                    || !matches!(prefix.parse::<ipnet::Ipv4Net>(), Ok(net) if net.prefix_len() == 32)
+                    || !p
+                        .steering
+                        .iter()
+                        .any(|s| s.prefix == *prefix && s.pre_routed)
+                    || group > 64
+                {
+                    return Err("a prefix has one return path".into());
+                }
             }
         }
     }

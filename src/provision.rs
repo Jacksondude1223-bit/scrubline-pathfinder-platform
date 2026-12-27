@@ -30,6 +30,7 @@ pub struct Desired {
 /// The parts of the box a pass manages.
 #[derive(Debug, Default, Clone)]
 pub struct Observed {
+    pub multipath: BTreeSet<String>,
     /// Our interfaces, by name, with the line each was built from, which is kept as its alias.
     pub links: BTreeMap<String, String>,
     /// Routes through our interfaces, as (destination, interface).
@@ -356,6 +357,24 @@ pub fn plan(desired: &Desired, observed: &Observed) -> Result<Pass> {
                     .ok_or_else(refuse)?;
                 routes.insert((dst, name.to_string()), line);
             }
+            ["ip", "route", "replace", dst, hops @ ..]
+                if hops.len() >= 10 && hops.len() <= 320 && hops.len() % 5 == 0 =>
+            {
+                let dst = destination(dst)
+                    .filter(|v| !v.ends_with("/0"))
+                    .ok_or_else(refuse)?;
+                let mut devices = BTreeSet::new();
+                for hop in hops.chunks_exact(5) {
+                    match hop {
+                        ["nexthop", "dev", name, "weight", "1"]
+                            if interface(name) && devices.insert(*name) => {}
+                        _ => return Err(refuse()),
+                    }
+                }
+                for name in devices {
+                    routes.insert((dst.clone(), name.to_string()), line);
+                }
+            }
             ["nft", "add", "rule", "inet", "scrubline", tail @ ..] if rule(tail) => {
                 nft.push_str(&line[4..]);
                 nft.push('\n');
@@ -440,10 +459,17 @@ pub fn plan(desired: &Desired, observed: &Observed) -> Result<Pass> {
         pass.steps.push(step(line, name));
     }
     // Deleting an interface takes its routes with it; the rest are removed one by one.
+    let mut removed_groups = BTreeSet::new();
     for (dst, dev) in &observed.routes {
-        if !routes.contains_key(&(dst.clone(), dev.clone())) && !rebuilt.contains(dev) {
-            pass.steps
-                .push(step(&format!("ip route del {dst} dev {dev}"), dev));
+        if !routes.keys().any(|(wanted, _)| wanted == dst) && !rebuilt.contains(dev) {
+            if observed.multipath.contains(dst) {
+                if removed_groups.insert(dst) {
+                    pass.steps.push(step(&format!("ip route del {dst}"), dev));
+                }
+            } else {
+                pass.steps
+                    .push(step(&format!("ip route del {dst} dev {dev}"), dev));
+            }
         }
     }
     for ((_, dev), line) in &routes {
@@ -696,8 +722,22 @@ pub fn observe(r: &mut impl Runner) -> Result<Observed> {
         };
         for route in json_rows(&raw)? {
             let dev = route["dev"].as_str().unwrap_or_default();
-            if let (true, Some(dst)) = (ours(dev), route["dst"].as_str().and_then(destination)) {
-                o.routes.insert((dst, dev.into()));
+            if let Some(dst) = route["dst"].as_str().and_then(destination) {
+                if ours(dev) {
+                    o.routes.insert((dst.clone(), dev.into()));
+                }
+                if let Some(hops) = route["nexthops"].as_array() {
+                    if !hops.is_empty()
+                        && hops.iter().all(|hop| hop["dev"].as_str().is_some_and(ours))
+                    {
+                        o.multipath.insert(dst.clone());
+                    }
+                    for hop in hops {
+                        if let Some(name) = hop["dev"].as_str().filter(|name| ours(name)) {
+                            o.routes.insert((dst.clone(), name.into()));
+                        }
+                    }
+                }
             }
         }
     }
@@ -950,6 +990,7 @@ mod tests {
     fn a_box_already_in_step_is_left_alone() {
         let d = desired(&[ADD, SET, ROUTE, BUCKET, QUEUE]);
         let o = Observed {
+            multipath: BTreeSet::new(),
             links: BTreeMap::from([("scr-nw".into(), ADD.into())]),
             routes: BTreeSet::from([("203.0.113.0/24".into(), "scr-nw".into())]),
             shapers: BTreeMap::from([("scr-nw".into(), SHAPED)]),
@@ -962,6 +1003,7 @@ mod tests {
     fn a_shaper_is_set_again_where_it_differs() {
         let d = desired(&[ADD, SET, ROUTE, BUCKET, QUEUE]);
         let with = |shaper: Option<Shaper>| Observed {
+            multipath: BTreeSet::new(),
             links: BTreeMap::from([("scr-nw".into(), ADD.into())]),
             routes: BTreeSet::from([("203.0.113.0/24".into(), "scr-nw".into())]),
             shapers: shaper
@@ -1063,6 +1105,7 @@ mod tests {
         let moved = "ip link add scr-nw type gre local 192.0.2.1 remote 198.51.100.9 key 42";
         let d = desired(&[moved, SET, ROUTE, BUCKET, QUEUE]);
         let o = Observed {
+            multipath: BTreeSet::new(),
             links: BTreeMap::from([
                 ("scr-nw".into(), ADD.into()),
                 (
@@ -1096,6 +1139,7 @@ mod tests {
         // A route the agent stopped asking for on an interface that stays is removed alone.
         let d = desired(&[ADD, SET]);
         let o = Observed {
+            multipath: BTreeSet::new(),
             links: BTreeMap::from([("scr-nw".into(), ADD.into())]),
             routes: BTreeSet::from([("198.51.100.7/32".into(), "scr-nw".into())]),
             ..Default::default()

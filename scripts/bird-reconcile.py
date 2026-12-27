@@ -120,7 +120,7 @@ def render(config, plan, sessions, tunnels, routes, links, peer_paths, inline_re
         active = {}
     ready = {
         network for route in routes
-        if route.get("type", "unicast") == "unicast" and route.get("dev") in managed
+        if route.get("type", "unicast") == "unicast" and (route.get("dev") in managed or (route.get("nexthops") and all(hop.get("dev") in managed for hop in route["nexthops"])))
         and (network := route_network(route)) in active
     }
     origins = [p for p in configured if any(n.subnet_of(p) for n in ready)]
